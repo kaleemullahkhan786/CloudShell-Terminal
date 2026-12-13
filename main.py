@@ -17,7 +17,7 @@ backup_task=None
 
 async def periodic_backup():
     while True:
-        await asyncio.sleep(1800)
+        await asyncio.sleep(300)
         try:
             result=await asyncio.to_thread(github_storage.backup)
             if result.get('enabled'): print('CloudShell backup completed:',result,flush=True)
@@ -84,6 +84,12 @@ async def startup():
     except Exception as exc:
         print('CloudShell restore warning:',str(exc),flush=True)
     ensure_tmux()
+    # Save a baseline immediately; do not wait for the periodic interval.
+    try:
+        initial=await asyncio.to_thread(github_storage.backup)
+        print('CloudShell initial backup result:',initial,flush=True)
+    except Exception as exc:
+        print('CloudShell initial backup FAILED:',str(exc),flush=True)
     backup_task=asyncio.create_task(periodic_backup())
 
 @app.on_event("shutdown")
