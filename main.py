@@ -3,6 +3,7 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+import github_storage
 
 APP_TOKEN=os.environ.get("TERMINAL_TOKEN","")
 WORKSPACE=Path(os.environ.get("WORKSPACE_DIR","/workspace")).resolve()
@@ -12,6 +13,15 @@ TMUX="/usr/bin/tmux"
 app=FastAPI(title="CloudShell Terminal")
 app.mount("/static",StaticFiles(directory="static"),name="static")
 active_clients={}
+backup_task=None
+
+async def periodic_backup():
+    while True:
+        await asyncio.sleep(1800)
+        try:
+            result=await asyncio.to_thread(github_storage.backup)
+            if result.get('enabled'): print('CloudShell backup completed:',result,flush=True)
+        except Exception as exc: print('CloudShell backup failed:',str(exc),flush=True)
 
 def authorized(token):
     if not APP_TOKEN or not token or token!=APP_TOKEN: raise HTTPException(401,"Unauthorized")
@@ -66,14 +76,40 @@ def detach(master,proc):
     except OSError: pass
 
 @app.on_event("startup")
-async def startup(): ensure_tmux()
+async def startup():
+    global backup_task
+    try:
+        restored=await asyncio.to_thread(github_storage.restore)
+        print('CloudShell storage startup:',restored,flush=True)
+    except Exception as exc:
+        print('CloudShell restore warning:',str(exc),flush=True)
+    ensure_tmux()
+    backup_task=asyncio.create_task(periodic_backup())
 
 @app.on_event("shutdown")
 async def shutdown():
+    global backup_task
+    if backup_task:
+        backup_task.cancel()
+    try:
+        await asyncio.to_thread(github_storage.backup)
+    except Exception as exc: print('CloudShell shutdown backup warning:',str(exc),flush=True)
     for master,proc in list(active_clients.values()): detach(master,proc)
 
 @app.get("/health")
 def health(): return {"status":"ok","service":"CloudShell Terminal"}
+
+@app.get("/api/storage/status")
+def storage_status(x_terminal_token:str|None=Header(default=None)):
+    authorized(x_terminal_token)
+    try: return github_storage.status()
+    except Exception as exc: raise HTTPException(503,"Storage status unavailable: "+str(exc))
+
+@app.post("/api/storage/backup")
+async def storage_backup(x_terminal_token:str|None=Header(default=None)):
+    authorized(x_terminal_token)
+    try: return await asyncio.to_thread(github_storage.backup)
+    except Exception as exc: raise HTTPException(503,"Backup failed: "+str(exc))
 
 @app.get("/",response_class=HTMLResponse)
 def home(): return Path("static/index.html").read_text()
