@@ -51,7 +51,7 @@ async def stream(master,proc,ws):
             ready,_,_=select.select([master],[],[],0.15)
             if ready:
                 data=os.read(master,8192)
-                if data: await ws.send_bytes(data)
+                if data: await ws.send_text(data.decode(errors="replace"))
         except (OSError,ValueError,WebSocketDisconnect): break
         await asyncio.sleep(0)
 
