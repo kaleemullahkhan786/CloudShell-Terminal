@@ -67,7 +67,7 @@ def _put(repo, path, raw, message):
     return _request("PUT", f"/repos/{OWNER}/{repo}/contents/{urllib.parse.quote(path, safe='/')}", payload)
 
 
-_REMOTE_LOCK_PATH = ".cloudshell-backup-lock-v2.json"
+_REMOTE_LOCK_PATH = ".cloudshell-backup-lock-v3.json"
 _REMOTE_LOCK_TTL_SECONDS = 600
 
 def _acquire_remote_lock():
@@ -148,6 +148,49 @@ def _iter_files():
                 yield path, rel.as_posix(), stat
             except OSError: continue
 
+
+_INCREMENTAL_MANIFEST_PATH = "incremental.json"
+
+def _read_incremental_manifest():
+    candidates = []
+    for repo in _repo_names():
+        item = _contents(repo["name"], _INCREMENTAL_MANIFEST_PATH)
+        if not item or "content" not in item: continue
+        try:
+            data = json.loads(base64.b64decode(item["content"]))
+            data["_manifest_repo"] = repo["name"]
+            candidates.append(data)
+        except Exception: continue
+    return max(candidates, key=lambda x: x.get("created_at", "")) if candidates else None
+
+def _legacy_base_index():
+    """Hash files inside the existing encrypted v1 archive without uploading them again."""
+    manifest = _read_manifest()
+    if not manifest or manifest.get("version") == 2:
+        return {}, None
+    encrypted = bytearray()
+    for part in manifest.get("parts", []):
+        item = _contents(manifest.get("repo", manifest.get("_manifest_repo", PREFIX)), part)
+        if not item or "content" not in item:
+            raise StorageError(f"Existing backup part missing: {part}")
+        encrypted.extend(base64.b64decode(item["content"]))
+    if hashlib.sha256(encrypted).hexdigest() != manifest.get("sha256"):
+        raise StorageError("Existing GitHub backup checksum mismatch; refusing to replace or bypass it")
+    plain = _cipher().decrypt(bytes(encrypted[:12]), bytes(encrypted[12:]), b"CloudShell-Workspace-v1")
+    index = {}
+    with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
+        for member in tar.getmembers():
+            if not member.isfile(): continue
+            rel = Path(member.name).as_posix().lstrip("./")
+            parts = Path(rel).parts
+            if not rel or any(p in EXCLUDED_DIRS or p in EXCLUDED_NAMES for p in parts): continue
+            stream = tar.extractfile(member)
+            if stream is None: continue
+            raw = stream.read()
+            index[rel] = {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw),
+                          "mode": member.mode & 0o777, "source": "base"}
+    return index, manifest.get("created_at")
+
 def backup(progress=None):
     if not enabled(): return {"enabled": False, "message": "Storage credentials not configured"}
     if not _BACKUP_LOCK.acquire(blocking=False):
@@ -155,11 +198,18 @@ def backup(progress=None):
     remote_lock = None
     try:
         remote_lock = _acquire_remote_lock()
-        if progress: progress({"percent": 2, "stage": "Scanning workspace", "detail": "Comparing file fingerprints with the last backup"})
-        previous = _read_manifest()
-        old_files = previous.get("files", {}) if previous and previous.get("version") == 2 else {}
-        current_files = {}
-        changed = []
+        if progress: progress({"percent": 2, "stage": "Comparing existing GitHub backup", "detail": "Checking the existing snapshot before uploading anything"})
+        previous = _read_incremental_manifest()
+        if previous:
+            old_files = previous.get("files", {})
+            base_files = previous.get("base_files", [])
+            base_created_at = previous.get("base_created_at")
+        else:
+            old_files, base_created_at = _legacy_base_index()
+            base_files = sorted(old_files)
+            if not old_files:
+                raise StorageError("No readable existing backup was found. Refusing a full upload without a verified baseline.")
+        current_files, changed = {}, []
         scanned = 0
         for path, rel, stat in _iter_files():
             try: raw = path.read_bytes()
@@ -171,15 +221,8 @@ def backup(progress=None):
                 current_files[rel] = prior
             else:
                 changed.append((rel, raw, digest, stat.st_mode & 0o777))
-        if progress: progress({"percent": 25, "stage": "Scan completed", "detail": f"{scanned} files checked; {len(changed)} new or modified"})
-        if not changed and previous and previous.get("version") == 2:
-            # Still refresh the manifest timestamp and file list, so deleted files disappear from the active snapshot.
-            manifest = {"version": 2, "created_at": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ"), "files": current_files}
-            repo = _choose_repo()
-            if progress: progress({"percent": 85, "stage": "Finalizing backup", "detail": "No file uploads needed; all content is already stored"})
-            _put(repo, "latest.json", json.dumps(manifest, separators=(",", ":")).encode(), "Update CloudShell incremental backup manifest")
-            if progress: progress({"percent": 100, "stage": "Backup completed", "detail": "No changes detected; zero file uploads"})
-            return {"enabled": True, "repo": repo, "created_at": manifest["created_at"], "files_scanned": scanned, "files_uploaded": 0, "files_unchanged": scanned, "parts_uploaded": 0, "incremental": True}
+        deleted = sorted(set(base_files) - set(current_files))
+        if progress: progress({"percent": 25, "stage": "Comparison completed", "detail": f"{scanned} files checked; {len(changed)} changed/new; {len(deleted)} deleted"})
         repo = _choose_repo()
         uploaded_parts = 0
         total_parts = sum(max(1, (len(raw) + CHUNK_BYTES - 1) // CHUNK_BYTES) for _, raw, _, _ in changed)
@@ -191,21 +234,24 @@ def backup(progress=None):
             for offset in range(0, len(encrypted), CHUNK_BYTES):
                 part_index = offset // CHUNK_BYTES
                 object_path = f"objects/{digest}/part-{part_index:05d}.enc"
-                _put(repo, object_path, encrypted[offset:offset + CHUNK_BYTES], f"Store CloudShell encrypted object {digest[:12]}")
+                _put(repo, object_path, encrypted[offset:offset + CHUNK_BYTES], f"Store changed CloudShell file {digest[:12]}")
                 part_paths.append({"repo": repo, "path": object_path})
                 done_parts += 1
                 uploaded_parts += 1
                 if progress: progress({"percent": 25 + int(60 * done_parts / max(total_parts, 1)), "stage": "Uploading changed files", "detail": f"{done_parts}/{total_parts} encrypted parts uploaded"})
-            current_files[rel] = {"sha256": digest, "size": len(raw), "mode": mode, "parts": part_paths}
+            current_files[rel] = {"sha256": digest, "size": len(raw), "mode": mode, "source": "object", "parts": part_paths}
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        manifest = {"version": 2, "created_at": stamp, "files": current_files}
-        if progress: progress({"percent": 95, "stage": "Finalizing backup", "detail": "Saving incremental file index"})
-        _put(repo, "latest.json", json.dumps(manifest, separators=(",", ":")).encode(), f"Update CloudShell incremental backup manifest {stamp}")
-        if progress: progress({"percent": 100, "stage": "Backup completed", "detail": "Incremental encrypted snapshot saved"})
-        return {"enabled": True, "repo": repo, "created_at": stamp, "files_scanned": scanned, "files_uploaded": len(changed), "files_unchanged": scanned - len(changed), "parts_uploaded": uploaded_parts, "incremental": True}
+        manifest = {"format": "CloudShell-incremental", "created_at": stamp, "base_created_at": base_created_at,
+                    "base_files": base_files, "files": current_files}
+        if progress: progress({"percent": 95, "stage": "Saving change index", "detail": "Recording changed files and deletions; unchanged files remain in the original GitHub snapshot"})
+        _put(repo, _INCREMENTAL_MANIFEST_PATH, json.dumps(manifest, separators=(",", ":")).encode(),
+             f"Update CloudShell incremental changes {stamp}")
+        if progress: progress({"percent": 100, "stage": "Backup completed", "detail": f"{len(changed)} changed/new files uploaded; {len(deleted)} deletions recorded"})
+        return {"enabled": True, "repo": repo, "created_at": stamp, "files_scanned": scanned,
+                "files_uploaded": len(changed), "files_unchanged": scanned - len(changed),
+                "files_deleted": len(deleted), "parts_uploaded": uploaded_parts, "incremental": True}
     finally:
-        if remote_lock:
-            _release_remote_lock(remote_lock)
+        if remote_lock: _release_remote_lock(remote_lock)
         _BACKUP_LOCK.release()
 
 def _restore_legacy():
@@ -240,6 +286,39 @@ def _restore_legacy():
 
 def restore():
     if not enabled(): return {"enabled": False, "message": "Storage credentials not configured"}
+    incremental = _read_incremental_manifest()
+    if incremental:
+        base_result = _restore_legacy()
+        if not base_result or not base_result.get("restored"):
+            raise StorageError("Incremental backup requires its original base snapshot, but it could not be restored")
+        restored = 0
+        active = set(incremental.get("files", {}))
+        for rel, entry in incremental.get("files", {}).items():
+            if entry.get("source") != "object": continue
+            target = (WORKSPACE / rel).resolve()
+            if target != WORKSPACE and WORKSPACE not in target.parents: raise StorageError("Unsafe path in incremental manifest")
+            encrypted = bytearray()
+            for part in entry.get("parts", []):
+                item = _contents(part["repo"], part["path"])
+                if not item or "content" not in item: raise StorageError(f"Backup object missing: {part['path']}")
+                encrypted.extend(base64.b64decode(item["content"]))
+            digest = entry["sha256"]
+            plain = _cipher().decrypt(bytes(encrypted[:12]), bytes(encrypted[12:]), ("CloudShell-File-v2:" + digest).encode())
+            if hashlib.sha256(plain).hexdigest() != digest: raise StorageError(f"File checksum mismatch: {rel}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(plain)
+            try: target.chmod(int(entry.get("mode", 0o644)))
+            except OSError: pass
+            restored += 1
+        for rel in incremental.get("base_files", []):
+            if rel in active: continue
+            target = (WORKSPACE / rel).resolve()
+            if target != WORKSPACE and WORKSPACE not in target.parents: raise StorageError("Unsafe deletion path in incremental manifest")
+            try:
+                if target.is_file() or target.is_symlink(): target.unlink()
+            except FileNotFoundError: pass
+        return {"enabled": True, "restored": True, "incremental": True, "repo": incremental.get("_manifest_repo"),
+                "created_at": incremental.get("created_at"), "files": base_result.get("files", 0) + restored}
     manifest = _read_manifest()
     if not manifest:
         legacy = _restore_legacy()
@@ -271,4 +350,4 @@ def status():
     if not enabled(): return {"enabled": False, "configured_token": bool(TOKEN), "configured_encryption_key": bool(KEY_TEXT), "owner": OWNER}
     repos = _repo_names()
     manifest = _read_manifest()
-    return {"enabled": True, "owner": OWNER, "repositories": [{"name": r["name"], "size_kb": r.get("size", 0)} for r in repos], "max_repo_kb": MAX_REPO_KB, "backup_version": manifest.get("version") if manifest else None, "tracked_files": len(manifest.get("files", {})) if manifest and manifest.get("version") == 2 else None}
+    return {"enabled": True, "owner": OWNER, "repositories": [{"name": r["name"], "size_kb": r.get("size", 0)} for r in repos], "max_repo_kb": MAX_REPO_KB, "backup_version": "incremental-over-legacy" if _read_incremental_manifest() else (manifest.get("version") if manifest else None), "tracked_files": len(_read_incremental_manifest().get("files", {})) if _read_incremental_manifest() else (len(manifest.get("files", {})) if manifest and manifest.get("version") == 2 else None)}
