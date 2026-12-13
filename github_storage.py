@@ -1,5 +1,5 @@
 """Encrypted, rotating GitHub snapshot storage for CloudShell workspace."""
-import base64, hashlib, io, json, os, tarfile, time, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, io, json, os, tarfile, time, threading, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from datetime import datetime, timezone
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -12,6 +12,7 @@ KEY_TEXT = os.getenv("BACKUP_ENCRYPTION_KEY", "")
 WORKSPACE = Path(os.getenv("WORKSPACE_DIR", "/workspace")).resolve()
 MAX_REPO_KB = int(os.getenv("GITHUB_STORAGE_MAX_REPO_KB", "450000"))
 CHUNK_BYTES = 900 * 1024
+_BACKUP_LOCK = threading.Lock()
 EXCLUDED_DIRS = {".git", "__pycache__", ".cache", "node_modules", ".venv", "venv", ".ssh", ".aws"}
 EXCLUDED_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"}
 
@@ -87,33 +88,52 @@ def _cipher():
     if not KEY_TEXT: raise StorageError("BACKUP_ENCRYPTION_KEY is not configured")
     return AESGCM(hashlib.sha256(KEY_TEXT.encode()).digest())
 
-def _archive():
+def _archive(progress=None):
     stream = io.BytesIO()
+    files = []
+    if WORKSPACE.exists():
+        for path in WORKSPACE.rglob("*"):
+            rel = path.relative_to(WORKSPACE)
+            if any(part in EXCLUDED_DIRS or part in EXCLUDED_NAMES for part in rel.parts): continue
+            if path.is_file() and not path.is_symlink(): files.append((path, rel))
+    total = max(len(files), 1)
     with tarfile.open(fileobj=stream, mode="w:gz") as tar:
-        if WORKSPACE.exists():
-            for path in WORKSPACE.rglob("*"):
-                rel = path.relative_to(WORKSPACE)
-                if any(part in EXCLUDED_DIRS or part in EXCLUDED_NAMES for part in rel.parts): continue
-                if path.is_file() and not path.is_symlink():
-                    try: tar.add(path, arcname=str(rel), recursive=False)
-                    except (OSError, PermissionError): pass
+        for index, (path, rel) in enumerate(files, 1):
+            try: tar.add(path, arcname=str(rel), recursive=False)
+            except (OSError, PermissionError): pass
+            if progress and (index == total or index % 5 == 0):
+                progress({"percent": 5 + int(25 * index / total), "stage": "Preparing workspace archive", "detail": f"{index}/{len(files)} files processed"})
     return stream.getvalue()
 
-def backup():
+def backup(progress=None):
     if not enabled(): return {"enabled": False, "message": "Storage credentials not configured"}
-    raw = _archive()
-    nonce = os.urandom(12)
-    encrypted = nonce + _cipher().encrypt(nonce, raw, b"CloudShell-Workspace-v1")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    repo = _choose_repo()
-    parts = []
-    for offset in range(0, len(encrypted), CHUNK_BYTES):
-        path = f"snapshots/{stamp}/part-{offset // CHUNK_BYTES:05d}.enc"
-        _put(repo, path, encrypted[offset:offset+CHUNK_BYTES], f"CloudShell encrypted backup {stamp}")
-        parts.append(path)
-    manifest = {"version":1,"created_at":stamp,"repo":repo,"parts":parts,"bytes":len(encrypted),"sha256":hashlib.sha256(encrypted).hexdigest()}
-    _put(repo, "latest.json", json.dumps(manifest, separators=(",",":")).encode(), f"Update CloudShell backup manifest {stamp}")
-    return {"enabled":True,"repo":repo,"created_at":stamp,"bytes":len(encrypted),"parts":len(parts)}
+    if not _BACKUP_LOCK.acquire(blocking=False):
+        raise StorageError("Another backup is already running. Please wait for it to finish.")
+    try:
+        if progress: progress({"percent": 2, "stage": "Starting backup", "detail": "Preparing secure snapshot"})
+        raw = _archive(progress)
+        if progress: progress({"percent": 35, "stage": "Encrypting backup", "detail": "Securing workspace archive"})
+        nonce = os.urandom(12)
+        encrypted = nonce + _cipher().encrypt(nonce, raw, b"CloudShell-Workspace-v1")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        if progress: progress({"percent": 40, "stage": "Connecting to GitHub", "detail": "Selecting private backup repository"})
+        repo = _choose_repo()
+        parts = []
+        total_parts = max(1, (len(encrypted) + CHUNK_BYTES - 1) // CHUNK_BYTES)
+        for offset in range(0, len(encrypted), CHUNK_BYTES):
+            index = offset // CHUNK_BYTES
+            path = f"snapshots/{stamp}/part-{index:05d}.enc"
+            _put(repo, path, encrypted[offset:offset+CHUNK_BYTES], f"CloudShell encrypted backup {stamp}")
+            parts.append(path)
+            if progress: progress({"percent": 40 + int(50 * len(parts) / total_parts), "stage": "Uploading encrypted backup", "detail": f"{len(parts)}/{total_parts} parts uploaded"})
+        if progress: progress({"percent": 95, "stage": "Finalizing backup", "detail": "Writing latest backup manifest"})
+        manifest = {"version":1,"created_at":stamp,"repo":repo,"parts":parts,"bytes":len(encrypted),"sha256":hashlib.sha256(encrypted).hexdigest()}
+        _put(repo, "latest.json", json.dumps(manifest, separators=(",",":")).encode(), f"Update CloudShell backup manifest {stamp}")
+        result = {"enabled":True,"repo":repo,"created_at":stamp,"bytes":len(encrypted),"parts":len(parts)}
+        if progress: progress({"percent":100,"stage":"Backup completed","detail":"Encrypted snapshot saved successfully"})
+        return result
+    finally:
+        _BACKUP_LOCK.release()
 
 def restore():
     if not enabled(): return {"enabled":False,"message":"Storage credentials not configured"}
