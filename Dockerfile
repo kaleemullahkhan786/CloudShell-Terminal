@@ -5,6 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=terminal:terminal main.py .
+COPY --chown=terminal:terminal github_storage.py .
 COPY --chown=terminal:terminal static ./static
 USER terminal
 EXPOSE 10000
