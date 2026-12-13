@@ -181,7 +181,8 @@ def _legacy_base_index():
     with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
         for member in tar.getmembers():
             if not member.isfile(): continue
-            rel = Path(member.name).as_posix().lstrip("./")
+            rel = Path(member.name).as_posix()
+            while rel.startswith("./"): rel = rel[2:]
             parts = Path(rel).parts
             if not rel or any(p in EXCLUDED_DIRS or p in EXCLUDED_NAMES for p in parts): continue
             stream = tar.extractfile(member)
