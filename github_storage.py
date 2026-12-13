@@ -178,8 +178,14 @@ def _legacy_base_index():
         raise StorageError("Existing GitHub backup checksum mismatch; refusing to replace or bypass it")
     plain = _cipher().decrypt(bytes(encrypted[:12]), bytes(encrypted[12:]), b"CloudShell-Workspace-v1")
     index = {}
+    directories = []
     with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
         for member in tar.getmembers():
+            rel_name = Path(member.name).as_posix()
+            while rel_name.startswith("./"): rel_name = rel_name[2:]
+            rel_parts = Path(rel_name).parts
+            if member.isdir() and rel_name and not any(p in EXCLUDED_DIRS or p in EXCLUDED_NAMES for p in rel_parts):
+                directories.append(rel_name.rstrip("/"))
             if not member.isfile(): continue
             rel = Path(member.name).as_posix()
             while rel.startswith("./"): rel = rel[2:]
@@ -190,7 +196,7 @@ def _legacy_base_index():
             raw = stream.read()
             index[rel] = {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw),
                           "mode": member.mode & 0o777, "source": "base"}
-    return index, manifest.get("created_at")
+    return index, manifest.get("created_at"), sorted(set(directories))
 
 def backup(progress=None):
     if not enabled(): return {"enabled": False, "message": "Storage credentials not configured"}
@@ -205,12 +211,22 @@ def backup(progress=None):
             old_files = previous.get("files", {})
             base_files = previous.get("base_files", [])
             base_created_at = previous.get("base_created_at")
+            base_dirs = previous.get("base_directories", [])
         else:
-            old_files, base_created_at = _legacy_base_index()
+            old_files, base_created_at, base_dirs = _legacy_base_index()
             base_files = sorted(old_files)
             if not old_files:
                 raise StorageError("No readable existing backup was found. Refusing a full upload without a verified baseline.")
         current_files, changed = {}, []
+        current_dirs = []
+        for directory in WORKSPACE.rglob("*"):
+            if directory.is_symlink() or not directory.is_dir(): continue
+            rel_dir = directory.relative_to(WORKSPACE).as_posix()
+            parts = Path(rel_dir).parts
+            if any(part in EXCLUDED_DIRS or part in EXCLUDED_NAMES for part in parts): continue
+            current_dirs.append(rel_dir)
+        current_dirs = sorted(set(current_dirs))
+        new_dirs = sorted(set(current_dirs) - set(base_dirs))
         scanned = 0
         for path, rel, stat in _iter_files():
             try: raw = path.read_bytes()
@@ -223,7 +239,7 @@ def backup(progress=None):
             else:
                 changed.append((rel, raw, digest, stat.st_mode & 0o777))
         deleted = sorted(set(base_files) - set(current_files))
-        if progress: progress({"percent": 25, "stage": "Comparison completed", "detail": f"{scanned} files checked; {len(changed)} changed/new; {len(deleted)} deleted"})
+        if progress: progress({"percent": 25, "stage": "Comparison completed", "detail": f"{scanned} files checked; {len(changed)} changed/new; {len(new_dirs)} new folders; {len(deleted)} deleted"})
         repo = _choose_repo()
         uploaded_parts = 0
         total_parts = sum(max(1, (len(raw) + CHUNK_BYTES - 1) // CHUNK_BYTES) for _, raw, _, _ in changed)
@@ -243,14 +259,14 @@ def backup(progress=None):
             current_files[rel] = {"sha256": digest, "size": len(raw), "mode": mode, "source": "object", "parts": part_paths}
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         manifest = {"format": "CloudShell-incremental", "created_at": stamp, "base_created_at": base_created_at,
-                    "base_files": base_files, "files": current_files}
+                    "base_files": base_files, "base_directories": sorted(set(base_dirs)), "directories": current_dirs, "files": current_files}
         if progress: progress({"percent": 95, "stage": "Saving change index", "detail": "Recording changed files and deletions; unchanged files remain in the original GitHub snapshot"})
         _put(repo, _INCREMENTAL_MANIFEST_PATH, json.dumps(manifest, separators=(",", ":")).encode(),
              f"Update CloudShell incremental changes {stamp}")
         if progress: progress({"percent": 100, "stage": "Backup completed", "detail": f"{len(changed)} changed/new files uploaded; {len(deleted)} deletions recorded"})
         return {"enabled": True, "repo": repo, "created_at": stamp, "files_scanned": scanned,
                 "files_uploaded": len(changed), "files_unchanged": scanned - len(changed),
-                "files_deleted": len(deleted), "parts_uploaded": uploaded_parts, "incremental": True}
+                "files_deleted": len(deleted), "folders_added": len(new_dirs), "folders_tracked": len(current_dirs), "parts_uploaded": uploaded_parts, "incremental": True}
     finally:
         if remote_lock: _release_remote_lock(remote_lock)
         _BACKUP_LOCK.release()
@@ -293,6 +309,10 @@ def restore():
         if not base_result or not base_result.get("restored"):
             raise StorageError("Incremental backup requires its original base snapshot, but it could not be restored")
         restored = 0
+        for rel_dir in incremental.get("directories", incremental.get("base_directories", [])):
+            directory = (WORKSPACE / rel_dir).resolve()
+            if directory != WORKSPACE and WORKSPACE not in directory.parents: raise StorageError("Unsafe directory path in incremental manifest")
+            directory.mkdir(parents=True, exist_ok=True)
         active = set(incremental.get("files", {}))
         for rel, entry in incremental.get("files", {}).items():
             if entry.get("source") != "object": continue
