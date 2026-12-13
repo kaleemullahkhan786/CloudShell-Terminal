@@ -11,7 +11,7 @@ TOKEN = os.getenv("GITHUB_STORAGE_TOKEN", "")
 KEY_TEXT = os.getenv("BACKUP_ENCRYPTION_KEY", "")
 WORKSPACE = Path(os.getenv("WORKSPACE_DIR", "/workspace")).resolve()
 MAX_REPO_KB = int(os.getenv("GITHUB_STORAGE_MAX_REPO_KB", "450000"))
-CHUNK_BYTES = 20 * 1024 * 1024
+CHUNK_BYTES = 900 * 1024
 EXCLUDED_DIRS = {".git", "__pycache__", ".cache", "node_modules", ".venv", "venv", ".ssh", ".aws"}
 EXCLUDED_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"}
 
@@ -76,7 +76,9 @@ def _choose_repo():
         return _create_repo(PREFIX)["name"]
     current = repos[-1]["name"]
     if _size(current) >= MAX_REPO_KB:
-        next_name = f"{PREFIX}-{len(repos)}"
+        suffix = current[len(PREFIX):]
+        current_index = int(suffix[1:]) if suffix.startswith("-") and suffix[1:].isdigit() else 0
+        next_name = f"{PREFIX}-{current_index + 1}"
         existing = next((r for r in repos if r["name"] == next_name), None)
         return existing["name"] if existing else _create_repo(next_name)["name"]
     return current
