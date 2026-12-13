@@ -14,6 +14,7 @@ app=FastAPI(title="CloudShell Terminal")
 app.mount("/static",StaticFiles(directory="static"),name="static")
 active_clients={}
 backup_task=None
+backup_jobs={}
 
 async def periodic_backup():
     while True:
@@ -111,11 +112,29 @@ def storage_status(x_terminal_token:str|None=Header(default=None)):
     try: return github_storage.status()
     except Exception as exc: raise HTTPException(503,"Storage status unavailable: "+str(exc))
 
+async def run_manual_backup(job_id):
+    def report(state):
+        backup_jobs[job_id].update(state)
+    try:
+        result = await asyncio.to_thread(github_storage.backup, report)
+        backup_jobs[job_id].update({"status":"completed","percent":100,"stage":"Backup completed","detail":"Backup Completed Successfully!","result":result})
+    except Exception as exc:
+        backup_jobs[job_id].update({"status":"failed","stage":"Backup failed","error":str(exc)})
+
 @app.post("/api/storage/backup")
 async def storage_backup(x_terminal_token:str|None=Header(default=None)):
     authorized(x_terminal_token)
-    try: return await asyncio.to_thread(github_storage.backup)
-    except Exception as exc: raise HTTPException(503,"Backup failed: "+str(exc))
+    job_id=uuid.uuid4().hex
+    backup_jobs[job_id]={"status":"running","percent":0,"stage":"Queued","detail":"Waiting to start"}
+    asyncio.create_task(run_manual_backup(job_id))
+    return {"job_id":job_id,"status":"running"}
+
+@app.get("/api/storage/backup/{job_id}")
+def storage_backup_progress(job_id:str,x_terminal_token:str|None=Header(default=None)):
+    authorized(x_terminal_token)
+    job=backup_jobs.get(job_id)
+    if not job: raise HTTPException(404,"Backup job not found")
+    return job
 
 @app.get("/",response_class=HTMLResponse)
 def home(): return Path("static/index.html").read_text()
