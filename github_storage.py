@@ -1,5 +1,5 @@
 """Encrypted, content-addressed incremental GitHub storage for CloudShell."""
-import base64, hashlib, io, json, os, tarfile, threading, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, io, json, os, tarfile, threading, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 from datetime import datetime, timezone
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -66,6 +66,45 @@ def _put(repo, path, raw, message):
     if old and old.get("sha"): payload["sha"] = old["sha"]
     return _request("PUT", f"/repos/{OWNER}/{repo}/contents/{urllib.parse.quote(path, safe='/')}", payload)
 
+
+_REMOTE_LOCK_PATH = ".cloudshell-backup-lock.json"
+_REMOTE_LOCK_TTL_SECONDS = 3600
+
+def _acquire_remote_lock():
+    """Acquire a GitHub-backed lock shared by all Render instances."""
+    repos = _repo_names()
+    repo = repos[0]["name"] if repos else _create_repo(PREFIX)["name"]
+    existing = _contents(repo, _REMOTE_LOCK_PATH)
+    if existing and existing.get("content"):
+        try:
+            lock_data = json.loads(base64.b64decode(existing["content"]))
+            expires = datetime.fromisoformat(lock_data["expires_at"])
+        except Exception:
+            expires = datetime.now(timezone.utc)
+        if expires > datetime.now(timezone.utc):
+            raise StorageError("Another backup is already running on the server. Please wait for it to finish.")
+        _request("DELETE", f"/repos/{OWNER}/{repo}/contents/{_REMOTE_LOCK_PATH}", {"message":"Remove expired CloudShell backup lock","sha":existing["sha"]})
+    token = uuid.uuid4().hex
+    lock_data = {"token":token,"expires_at":(datetime.now(timezone.utc) + __import__("datetime").timedelta(seconds=_REMOTE_LOCK_TTL_SECONDS)).isoformat()}
+    payload = {"message":"Acquire CloudShell backup lock","content":base64.b64encode(json.dumps(lock_data).encode()).decode()}
+    try:
+        _request("PUT", f"/repos/{OWNER}/{repo}/contents/{_REMOTE_LOCK_PATH}", payload)
+    except StorageError as exc:
+        if "GitHub API 409" in str(exc) or "GitHub API 422" in str(exc):
+            raise StorageError("Another backup is already running on the server. Please wait for it to finish.") from exc
+        raise
+    return {"repo":repo,"token":token}
+
+def _release_remote_lock(lock):
+    try:
+        item = _contents(lock["repo"], _REMOTE_LOCK_PATH)
+        if not item or not item.get("content"): return
+        data = json.loads(base64.b64decode(item["content"]))
+        if data.get("token") != lock["token"]: return
+        _request("DELETE", f"/repos/{OWNER}/{lock['repo']}/contents/{_REMOTE_LOCK_PATH}", {"message":"Release CloudShell backup lock","sha":item["sha"]})
+    except Exception as exc:
+        print("CloudShell remote backup lock release warning:", str(exc), flush=True)
+
 def _size(repo):
     return int(_request("GET", f"/repos/{OWNER}/{repo}").get("size", 0))
 
@@ -113,7 +152,9 @@ def backup(progress=None):
     if not enabled(): return {"enabled": False, "message": "Storage credentials not configured"}
     if not _BACKUP_LOCK.acquire(blocking=False):
         raise StorageError("Another backup is already running. Please wait for it to finish.")
+    remote_lock = None
     try:
+        remote_lock = _acquire_remote_lock()
         if progress: progress({"percent": 2, "stage": "Scanning workspace", "detail": "Comparing file fingerprints with the last backup"})
         previous = _read_manifest()
         old_files = previous.get("files", {}) if previous and previous.get("version") == 2 else {}
@@ -163,6 +204,8 @@ def backup(progress=None):
         if progress: progress({"percent": 100, "stage": "Backup completed", "detail": "Incremental encrypted snapshot saved"})
         return {"enabled": True, "repo": repo, "created_at": stamp, "files_scanned": scanned, "files_uploaded": len(changed), "files_unchanged": scanned - len(changed), "parts_uploaded": uploaded_parts, "incremental": True}
     finally:
+        if remote_lock:
+            _release_remote_lock(remote_lock)
         _BACKUP_LOCK.release()
 
 def _restore_legacy():
