@@ -3,6 +3,7 @@ import os
 import pty
 import select
 import signal
+import shutil
 import struct
 import subprocess
 import termios
@@ -32,9 +33,11 @@ def start_session():
     sid = str(uuid.uuid4())
     master, slave = pty.openpty()
     env = os.environ.copy()
-    env.update({"TERM": "xterm-256color", "HOME": str(WORKSPACE), "PS1": "\\[\\e[32m\\]cloudshell> \\[$(tput sgr0)\\]"})
+    env.update({"TERM": "xterm-256color", "HOME": str(WORKSPACE), "PS1": "\\[\\e[32m\\]cloudshell> \\[$(tput sgr0)\\]", "fish_greeting": ""})
+    shell = shutil.which("fish") or "/bin/bash"
+    shell_args = [shell, "-i"] if shell.endswith("/fish") else [shell, "--noprofile", "--norc", "-i"]
     proc = subprocess.Popen(
-        ["/bin/bash", "--noprofile", "--norc", "-i"],
+        shell_args,
         stdin=slave, stdout=slave, stderr=slave,
         cwd=WORKSPACE, env=env, close_fds=True,
         start_new_session=True,
