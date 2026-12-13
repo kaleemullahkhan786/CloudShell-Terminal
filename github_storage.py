@@ -67,8 +67,8 @@ def _put(repo, path, raw, message):
     return _request("PUT", f"/repos/{OWNER}/{repo}/contents/{urllib.parse.quote(path, safe='/')}", payload)
 
 
-_REMOTE_LOCK_PATH = ".cloudshell-backup-lock.json"
-_REMOTE_LOCK_TTL_SECONDS = 3600
+_REMOTE_LOCK_PATH = ".cloudshell-backup-lock-v2.json"
+_REMOTE_LOCK_TTL_SECONDS = 600
 
 def _acquire_remote_lock():
     """Acquire a GitHub-backed lock shared by all Render instances."""
