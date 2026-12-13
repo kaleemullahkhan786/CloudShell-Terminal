@@ -14,6 +14,7 @@ app=FastAPI(title="CloudShell Terminal")
 app.mount("/static",StaticFiles(directory="static"),name="static")
 active_clients={}
 backup_task=None
+initial_backup_task=None
 backup_jobs={}
 
 async def periodic_backup():
@@ -23,6 +24,13 @@ async def periodic_backup():
             result=await asyncio.to_thread(github_storage.backup)
             if result.get('enabled'): print('CloudShell backup completed:',result,flush=True)
         except Exception as exc: print('CloudShell backup failed:',str(exc),flush=True)
+
+async def initial_backup():
+    try:
+        result=await asyncio.to_thread(github_storage.backup)
+        print('CloudShell initial backup result:',result,flush=True)
+    except Exception as exc:
+        print('CloudShell initial backup FAILED:',str(exc),flush=True)
 
 def authorized(token):
     if not APP_TOKEN or not token or token!=APP_TOKEN: raise HTTPException(401,"Unauthorized")
@@ -78,26 +86,24 @@ def detach(master,proc):
 
 @app.on_event("startup")
 async def startup():
-    global backup_task
+    global backup_task,initial_backup_task
     try:
         restored=await asyncio.to_thread(github_storage.restore)
         print('CloudShell storage startup:',restored,flush=True)
     except Exception as exc:
         print('CloudShell restore warning:',str(exc),flush=True)
     ensure_tmux()
-    # Save a baseline immediately; do not wait for the periodic interval.
-    try:
-        initial=await asyncio.to_thread(github_storage.backup)
-        print('CloudShell initial backup result:',initial,flush=True)
-    except Exception as exc:
-        print('CloudShell initial backup FAILED:',str(exc),flush=True)
+    # Do not block application readiness on a potentially large baseline backup.
+    initial_backup_task=asyncio.create_task(initial_backup())
     backup_task=asyncio.create_task(periodic_backup())
 
 @app.on_event("shutdown")
 async def shutdown():
-    global backup_task
+    global backup_task,initial_backup_task
     if backup_task:
         backup_task.cancel()
+    if initial_backup_task:
+        initial_backup_task.cancel()
     try:
         await asyncio.to_thread(github_storage.backup)
     except Exception as exc: print('CloudShell shutdown backup warning:',str(exc),flush=True)
