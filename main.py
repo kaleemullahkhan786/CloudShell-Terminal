@@ -119,6 +119,9 @@ async def terminal_socket(ws: WebSocket, session_id: str):
     try:
         while True:
             message = await ws.receive_text()
+            if message == "__PING__":
+                await ws.send_text("__PONG__")
+                continue
             if message.startswith("__RESIZE__:"):
                 try:
                     cols, rows = map(int, message.split(":", 1)[1].split(","))
