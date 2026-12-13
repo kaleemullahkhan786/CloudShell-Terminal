@@ -102,8 +102,11 @@ def home():
 async def terminal_socket(ws: WebSocket, session_id: str):
     offered = ws.scope.get("subprotocols", [])
     supplied = offered[1] if len(offered) > 1 else ""
-    if not APP_TOKEN or supplied != APP_TOKEN or session_id not in sessions:
+    if not APP_TOKEN or supplied != APP_TOKEN:
         await ws.close(code=4401)
+        return
+    if session_id not in sessions:
+        await ws.close(code=4404)
         return
     await ws.accept(subprotocol="cloudshell")
     session = sessions[session_id]
