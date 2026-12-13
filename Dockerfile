@@ -9,4 +9,4 @@ COPY --chown=terminal:terminal github_storage.py .
 COPY --chown=terminal:terminal static ./static
 USER terminal
 EXPOSE 10000
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "10000"]
+CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000}"]
