@@ -1,4 +1,4 @@
-""""Encrypted, content-addressed incremental GitHub storage for CloudShell."""
+"""Encrypted, content-addressed incremental GitHub storage for CloudShell."""
 import base64, hashlib, io, json, os, tarfile, threading, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from datetime import datetime, timezone
@@ -133,7 +133,7 @@ def backup(progress=None):
         if progress: progress({"percent": 25, "stage": "Scan completed", "detail": f"{scanned} files checked; {len(changed)} new or modified"})
         if not changed and previous and previous.get("version") == 2:
             # Still refresh the manifest timestamp and file list, so deleted files disappear from the active snapshot.
-            manifest = {"version": 2, "created_at": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), "files": current_files}
+            manifest = {"version": 2, "created_at": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ"), "files": current_files}
             repo = _choose_repo()
             if progress: progress({"percent": 85, "stage": "Finalizing backup", "detail": "No file uploads needed; all content is already stored"})
             _put(repo, "latest.json", json.dumps(manifest, separators=(",", ":")).encode(), "Update CloudShell incremental backup manifest")
@@ -156,7 +156,7 @@ def backup(progress=None):
                 uploaded_parts += 1
                 if progress: progress({"percent": 25 + int(60 * done_parts / max(total_parts, 1)), "stage": "Uploading changed files", "detail": f"{done_parts}/{total_parts} encrypted parts uploaded"})
             current_files[rel] = {"sha256": digest, "size": len(raw), "mode": mode, "parts": part_paths}
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         manifest = {"version": 2, "created_at": stamp, "files": current_files}
         if progress: progress({"percent": 95, "stage": "Finalizing backup", "detail": "Saving incremental file index"})
         _put(repo, "latest.json", json.dumps(manifest, separators=(",", ":")).encode(), f"Update CloudShell incremental backup manifest {stamp}")
