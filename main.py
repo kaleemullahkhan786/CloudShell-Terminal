@@ -95,7 +95,8 @@ async def startup():
     ensure_tmux()
     # Do not block application readiness on a potentially large baseline backup.
     initial_backup_task=asyncio.create_task(initial_backup())
-    backup_task=asyncio.create_task(periodic_backup())\n    command_task=asyncio.create_task(command_bridge_loop())
+    backup_task=asyncio.create_task(periodic_backup())
+    command_task=asyncio.create_task(command_bridge_loop())
 
 @app.on_event("shutdown")
 async def shutdown():
@@ -277,7 +278,7 @@ def _command_github_request(method, path, payload=None):
         raise RuntimeError(f"GitHub command API {exc.code}: {detail}") from exc
 
 def _command_issue_body(body):
-    match = re.search(r"```(?:bash|sh)\\s*\\n([\\s\\S]*?)\\n```", body or "")
+    match = re.search(r"```(?:bash|sh)\s*\n([\s\\S]*?)\n```", body or "")
     if not match:
         return None
     command = match.group(1).strip()
@@ -299,17 +300,17 @@ def _process_command_issue(issue):
         comments = _command_github_request(
             "GET", f"/repos/{COMMAND_REPO}/issues/{number}/comments?per_page=100"
         )
-        comment_text = "\\n".join(c.get("body", "") for c in comments)
+        comment_text = "\n".join(c.get("body", "") for c in comments)
         if "<!-- CLOUDSHELL:RUNNING -->" in comment_text or "<!-- CLOUDSHELL:DONE -->" in comment_text:
             return
         command = _command_issue_body(issue.get("body", ""))
         if not command:
-            _command_comment(number, "<!-- CLOUDSHELL:DONE -->\\nRejected: add the command in a fenced `sh` code block.")
+            _command_comment(number, "<!-- CLOUDSHELL:DONE -->\nRejected: add the command in a fenced `sh` code block.")
             _command_github_request("PATCH", f"/repos/{COMMAND_REPO}/issues/{number}", {"state": "closed"})
             return
         # Write the durable claim before executing, so a Render restart cannot
         # silently execute the same command twice.
-        _command_comment(number, "<!-- CLOUDSHELL:RUNNING -->\\nCloudShell accepted this command and started execution.")
+        _command_comment(number, "<!-- CLOUDSHELL:RUNNING -->\nCloudShell accepted this command and started execution.")
         try:
             result = subprocess.run(
                 ["/bin/bash", "-lc", command],
@@ -319,18 +320,18 @@ def _process_command_issue(issue):
                 timeout=COMMAND_TIMEOUT_SECONDS,
                 env=os.environ.copy(),
             )
-            output = (result.stdout or "") + (("\\n[stderr]\\n" + result.stderr) if result.stderr else "")
+            output = (result.stdout or "") + (("\n[stderr]\n" + result.stderr) if result.stderr else "")
             status = f"Exit code: {result.returncode}"
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            output = stdout + (("\\n[stderr]\\n" + stderr) if stderr else "")
+            output = stdout + (("\n[stderr]\n" + stderr) if stderr else "")
             status = f"Timed out after {COMMAND_TIMEOUT_SECONDS} seconds"
         except Exception as exc:
             output, status = "", "Execution error: " + str(exc)
         output = output[-45000:] if output else "(no output)"
         safe_output = output.replace("```", "` ``")
-        _command_comment(number, "<!-- CLOUDSHELL:DONE -->\\n**" + status + "**\\n\\n```text\\n" + safe_output + "\\n```")
+        _command_comment(number, "<!-- CLOUDSHELL:DONE -->\n**" + status + "**\n\n```text\n" + safe_output + "\n```")
         _command_github_request("PATCH", f"/repos/{COMMAND_REPO}/issues/{number}", {"state": "closed"})
         print(f"CloudShell command issue #{number} finished: {status}", flush=True)
     except Exception as exc:
