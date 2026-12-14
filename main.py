@@ -235,3 +235,125 @@ def download(filename:str,x_terminal_token:str|None=Header(default=None)):
     dest=(WORKSPACE/name).resolve()
     if WORKSPACE not in dest.parents or not dest.is_file(): raise HTTPException(404,"File not found")
     return FileResponse(dest,filename=name)
+
+
+# GitHub-backed command bridge. Commands are submitted as issues in a private
+# repository by the connected GitHub account and executed as the Render
+# container's unprivileged "terminal" user.
+import json, re, urllib.parse, urllib.request, urllib.error
+
+COMMAND_TOKEN = os.environ.get("GITHUB_COMMAND_TOKEN", "")
+COMMAND_REPO = os.environ.get("GITHUB_COMMAND_REPO", "")
+COMMAND_POLL_SECONDS = max(5, int(os.environ.get("GITHUB_COMMAND_POLL_SECONDS", "10")))
+COMMAND_TITLE_PREFIX = "[CloudShell Command] "
+COMMAND_TIMEOUT_SECONDS = 300
+command_task = None
+command_inflight = set()
+
+def _command_github_request(method, path, payload=None):
+    if not COMMAND_TOKEN or not COMMAND_REPO:
+        raise RuntimeError("GitHub command bridge is not configured")
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        "https://api.github.com" + path,
+        data=data,
+        method=method,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + COMMAND_TOKEN,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "CloudShell-Command-Bridge/1.0",
+            **({"Content-Type": "application/json"} if data is not None else {}),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as response:
+            raw = response.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:500]
+        raise RuntimeError(f"GitHub command API {exc.code}: {detail}") from exc
+
+def _command_issue_body(body):
+    match = re.search(r"```(?:bash|sh)\\s*\\n([\\s\\S]*?)\\n```", body or "")
+    if not match:
+        return None
+    command = match.group(1).strip()
+    return command if command else None
+
+def _command_comment(number, body):
+    _command_github_request(
+        "POST",
+        f"/repos/{COMMAND_REPO}/issues/{number}/comments",
+        {"body": body},
+    )
+
+def _process_command_issue(issue):
+    number = int(issue["number"])
+    if number in command_inflight:
+        return
+    command_inflight.add(number)
+    try:
+        comments = _command_github_request(
+            "GET", f"/repos/{COMMAND_REPO}/issues/{number}/comments?per_page=100"
+        )
+        comment_text = "\\n".join(c.get("body", "") for c in comments)
+        if "<!-- CLOUDSHELL:RUNNING -->" in comment_text or "<!-- CLOUDSHELL:DONE -->" in comment_text:
+            return
+        command = _command_issue_body(issue.get("body", ""))
+        if not command:
+            _command_comment(number, "<!-- CLOUDSHELL:DONE -->\\nRejected: add the command in a fenced `sh` code block.")
+            _command_github_request("PATCH", f"/repos/{COMMAND_REPO}/issues/{number}", {"state": "closed"})
+            return
+        # Write the durable claim before executing, so a Render restart cannot
+        # silently execute the same command twice.
+        _command_comment(number, "<!-- CLOUDSHELL:RUNNING -->\\nCloudShell accepted this command and started execution.")
+        try:
+            result = subprocess.run(
+                ["/bin/bash", "-lc", command],
+                cwd=str(WORKSPACE),
+                capture_output=True,
+                text=True,
+                timeout=COMMAND_TIMEOUT_SECONDS,
+                env=os.environ.copy(),
+            )
+            output = (result.stdout or "") + (("\\n[stderr]\\n" + result.stderr) if result.stderr else "")
+            status = f"Exit code: {result.returncode}"
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            output = stdout + (("\\n[stderr]\\n" + stderr) if stderr else "")
+            status = f"Timed out after {COMMAND_TIMEOUT_SECONDS} seconds"
+        except Exception as exc:
+            output, status = "", "Execution error: " + str(exc)
+        output = output[-45000:] if output else "(no output)"
+        safe_output = output.replace("```", "` ``")
+        _command_comment(number, "<!-- CLOUDSHELL:DONE -->\\n**" + status + "**\\n\\n```text\\n" + safe_output + "\\n```")
+        _command_github_request("PATCH", f"/repos/{COMMAND_REPO}/issues/{number}", {"state": "closed"})
+        print(f"CloudShell command issue #{number} finished: {status}", flush=True)
+    except Exception as exc:
+        print(f"CloudShell command bridge issue #{number} failed: {exc}", flush=True)
+    finally:
+        command_inflight.discard(number)
+
+async def command_bridge_loop():
+    if not COMMAND_TOKEN or not COMMAND_REPO:
+        print("CloudShell command bridge disabled: GITHUB_COMMAND_TOKEN or GITHUB_COMMAND_REPO missing", flush=True)
+        return
+    print("CloudShell GitHub command bridge enabled for configured private repository", flush=True)
+    while True:
+        try:
+            issues = await asyncio.to_thread(
+                _command_github_request,
+                "GET",
+                f"/repos/{COMMAND_REPO}/issues?state=open&per_page=100&sort=created&direction=asc",
+            )
+            for issue in issues:
+                if issue.get("pull_request") or not (issue.get("title") or "").startswith(COMMAND_TITLE_PREFIX):
+                    continue
+                await asyncio.to_thread(_process_command_issue, issue)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print("CloudShell command bridge polling warning:", str(exc), flush=True)
+        await asyncio.sleep(COMMAND_POLL_SECONDS)
