@@ -250,6 +250,7 @@ COMMAND_REPO = os.environ.get("GITHUB_COMMAND_REPO", "")
 COMMAND_POLL_SECONDS = max(5, int(os.environ.get("GITHUB_COMMAND_POLL_SECONDS", "10")))
 COMMAND_TITLE_PREFIX = "[CloudShell Command] "
 COMMAND_TIMEOUT_SECONDS = 300
+COMMAND_ALLOWED_USER = os.environ.get("GITHUB_COMMAND_ALLOWED_USER", "kaleemullahkhan786").strip().lower()
 command_task = None
 command_inflight = set()
 
@@ -293,6 +294,11 @@ def _command_comment(number, body):
 
 def _process_command_issue(issue):
     number = int(issue["number"])
+    author = ((issue.get("user") or {}).get("login") or "").strip().lower()
+    if not COMMAND_ALLOWED_USER or author != COMMAND_ALLOWED_USER:
+        _command_comment(number, "<!-- CLOUDSHELL:DONE -->\\nRejected: command issue author is not authorized.")
+        _command_github_request("PATCH", f"/repos/{COMMAND_REPO}/issues/{number}", {"state": "closed"})
+        return
     if number in command_inflight:
         return
     command_inflight.add(number)
