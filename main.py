@@ -95,7 +95,7 @@ async def startup():
     ensure_tmux()
     # Do not block application readiness on a potentially large baseline backup.
     initial_backup_task=asyncio.create_task(initial_backup())
-    backup_task=asyncio.create_task(periodic_backup())
+    backup_task=asyncio.create_task(periodic_backup())\n    command_task=asyncio.create_task(command_bridge_loop())
 
 @app.on_event("shutdown")
 async def shutdown():
