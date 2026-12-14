@@ -278,7 +278,7 @@ def _command_github_request(method, path, payload=None):
         raise RuntimeError(f"GitHub command API {exc.code}: {detail}") from exc
 
 def _command_issue_body(body):
-    match = re.search(r"```(?:bash|sh)\s*\n([\s\\S]*?)\n```", body or "")
+    match = re.search(r"```(?:bash|sh)\s*\n([\s\S]*?)\n```", body or "")
     if not match:
         return None
     command = match.group(1).strip()
