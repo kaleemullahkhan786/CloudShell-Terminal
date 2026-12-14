@@ -21,3 +21,17 @@ Deploy this repository to Render as a Docker web service. Set a strong random `T
 
 ## Important limitations
 Render Free services can sleep or restart, and their filesystem is ephemeral. A restart can terminate shell/background processes and erase workspace files. This is not a persistent VPS or a production-grade multi-user sandbox. Only install trusted packages and keep the access token private. The container runs as an unprivileged user.
+
+## ChatGPT command bridge (optional)
+
+The GitHub command bridge lets an authorized GitHub-connected ChatGPT session submit shell commands as issues in a private repository. The Render service polls that repository, runs each accepted command as the existing unprivileged `terminal` user in `WORKSPACE_DIR`, posts the output as an issue comment, and closes the issue.
+
+Configure these additional Render environment variables:
+
+- `GITHUB_COMMAND_TOKEN`: a GitHub fine-grained personal access token limited to the command repository, with **Issues: Read and write** permission.
+- `GITHUB_COMMAND_REPO`: private repository in `owner/name` form (for example, `kaleemullahkhan786/CloudShell-Terminal`).
+- `GITHUB_COMMAND_POLL_SECONDS`: optional polling interval; defaults to 10 seconds (minimum 5).
+
+To submit a command, create an issue in that repository with a title beginning `[CloudShell Command] ` and put the shell command in a fenced `sh` or `bash` block in the issue body. The bridge posts a durable running marker before execution to avoid silently rerunning a command after a Render restart. Commands time out after 300 seconds. Output is truncated to the latest 45,000 characters.
+
+**Security:** anyone who can create issues in the configured private repository may be able to request command execution. Keep repository access tightly restricted and never expose the token. Commands run with the container user's existing permissions; this does not grant root, Docker, host, or Render control-plane access. Do not deploy this feature until its token and repository access have been configured and reviewed.
