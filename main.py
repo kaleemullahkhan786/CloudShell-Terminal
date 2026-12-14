@@ -86,7 +86,7 @@ def detach(master,proc):
 
 @app.on_event("startup")
 async def startup():
-    global backup_task,initial_backup_task
+    global backup_task,initial_backup_task,command_task
     try:
         restored=await asyncio.to_thread(github_storage.restore)
         print('CloudShell storage startup:',restored,flush=True)
@@ -99,11 +99,13 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
-    global backup_task,initial_backup_task
+    global backup_task,initial_backup_task,command_task
     if backup_task:
         backup_task.cancel()
     if initial_backup_task:
         initial_backup_task.cancel()
+    if command_task:
+        command_task.cancel()
     try:
         await asyncio.to_thread(github_storage.backup)
     except Exception as exc: print('CloudShell shutdown backup warning:',str(exc),flush=True)
